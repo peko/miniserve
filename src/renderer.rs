@@ -53,6 +53,10 @@ pub fn page(
 
     let title_path = breadcrumbs_to_path_string(breadcrumbs);
 
+    let has_media = entries
+        .iter()
+        .any(|entry| entry.is_file() && media_kind(&entry.name).is_some());
+
     let upload_allowed = conf.allowed_upload_dir.is_empty()
         || conf
             .allowed_upload_dir
@@ -134,6 +138,15 @@ pub fn page(
                             }
                         }
 
+                        @if has_media {
+                            div.tool_row.view_tools {
+                                div.tool data-tool="view" role="group" aria-label="View mode" {
+                                    button type="button" data-view="list" aria-pressed="true" title="Show files as a list" { "List" }
+                                    button type="button" data-view="gallery" aria-pressed="false" title="Show media files as a gallery" { "Gallery" }
+                                }
+                            }
+                        }
+
                         div.tool_row.upload_tools {
                             @if conf.file_upload && upload_allowed {
                                 form.tool id="file_submit" data-tool="upload" action=(upload_action) method="POST" enctype="multipart/form-data" {
@@ -197,6 +210,9 @@ pub fn page(
                             }
                         }
                     }
+                    @if has_media {
+                        div #gallery hidden {}
+                    }
                     @if let Some(readme) = readme {
                         div id="readme" {
                             h3 id="readme-filename" { (readme.0) }
@@ -218,6 +234,9 @@ pub fn page(
                             (version_footer())
                         }
                     }
+                }
+                @if has_media {
+                    (media_viewer())
                 }
                 div.upload_area id="upload_area" {
                     template id="upload_file_item" {
@@ -639,9 +658,15 @@ fn entry_row(
     actions_conf: Option<ActionsConf>,
     route_prefix: &str,
 ) -> Markup {
+    let media = if raw || !entry.is_file() {
+        None
+    } else {
+        media_kind(&entry.name)
+    };
+
     html! {
         @let entry_type = entry.entry_type.clone();
-        tr .{ "entry-type-" (entry_type) } {
+        tr .{ "entry-type-" (entry_type) } data-media=[media] {
             td {
                 p {
                     @if entry.is_dir() {
@@ -719,6 +744,58 @@ fn entry_row(
         }
     }
 }
+
+/// Kind of media a file can be previewed as in the built-in gallery viewer.
+///
+/// Detection is based on the file extension only, the browser decides
+/// whether it can actually play or display the file.
+pub fn media_kind(name: &str) -> Option<&'static str> {
+    const IMAGE: &[&str] = &[
+        "apng", "avif", "bmp", "gif", "ico", "jfif", "jpeg", "jpg", "jxl", "pjpeg", "png", "svg",
+        "webp",
+    ];
+    const VIDEO: &[&str] = &["m4v", "mkv", "mov", "mp4", "ogv", "webm"];
+    const AUDIO: &[&str] = &[
+        "aac", "flac", "m4a", "mp3", "oga", "ogg", "opus", "wav", "weba",
+    ];
+
+    let (_, ext) = name.rsplit_once('.')?;
+    let ext = ext.to_ascii_lowercase();
+    let ext = ext.as_str();
+
+    if IMAGE.contains(&ext) {
+        Some("image")
+    } else if VIDEO.contains(&ext) {
+        Some("video")
+    } else if AUDIO.contains(&ext) {
+        Some("audio")
+    } else {
+        None
+    }
+}
+
+/// Partial: fullscreen media viewer (lightbox) with previous/next navigation
+fn media_viewer() -> Markup {
+    html! {
+        div #media-viewer role="dialog" aria-modal="true" aria-labelledby="media-viewer-title" hidden {
+            div.viewer-header {
+                span #media-viewer-counter {}
+                span #media-viewer-title {}
+                div.viewer-actions {
+                    a #media-viewer-open target="_blank" rel="noopener" title="Open original in a new tab" { "Open" }
+                    a #media-viewer-download download title="Download file" { "Download" }
+                    button type="button" #media-viewer-close title="Close (Esc)" aria-label="Close" { "✕" }
+                }
+            }
+            div #media-viewer-stage {}
+            button type="button" .viewer-nav.viewer-prev #media-viewer-prev title="Previous (←)" aria-label="Previous file" { "‹" }
+            button type="button" .viewer-nav.viewer-next #media-viewer-next title="Next (→)" aria-label="Next file" { "›" }
+        }
+        script { (PreEscaped(MEDIA_VIEWER_JS)) }
+    }
+}
+
+const MEDIA_VIEWER_JS: &str = include_str!("../data/gallery.js");
 
 /// Partial: up arrow
 fn arrow_up() -> Markup {
