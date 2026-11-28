@@ -6,7 +6,7 @@
 //  - adds a "Gallery" view mode that shows those files as a thumbnail grid,
 //  - opens media files in a fullscreen viewer instead of navigating away,
 //  - lets the user flip through the opened files back and forth
-//    (buttons, arrow keys, swipe), keeping the position in the URL hash so
+//    (click zones, arrow keys, swipe), keeping the position in the URL hash so
 //    the browser "Back" button closes the viewer and links can be shared.
 (function () {
     'use strict';
@@ -38,8 +38,6 @@
     const openEl = document.getElementById('media-viewer-open');
     const downloadEl = document.getElementById('media-viewer-download');
     const closeBtn = document.getElementById('media-viewer-close');
-    const prevBtn = document.getElementById('media-viewer-prev');
-    const nextBtn = document.getElementById('media-viewer-next');
 
     let current = -1;
     let returnFocus = null;
@@ -217,9 +215,7 @@
         downloadEl.href = item.href;
         downloadEl.setAttribute('download', item.name);
 
-        const single = items.length < 2;
-        prevBtn.hidden = single;
-        nextBtn.hidden = single;
+        viewer.classList.toggle('single', items.length < 2);
 
         preloadNeighbours(index);
     }
@@ -276,13 +272,29 @@
         openViewer((current + delta + items.length) % items.length, false);
     }
 
-    prevBtn.addEventListener('click', function () { step(-1); });
-    nextBtn.addEventListener('click', function () { step(1); });
     closeBtn.addEventListener('click', closeViewer);
 
-    // Clicking on the empty area around the media closes the viewer
+    // Click zones across the screen width: left third - previous file,
+    // middle third - close the viewer, right third - next file.
+    // Clicks on video/audio players are left to their own controls.
+    function zoneAt(event) {
+        if (event.target.closest('video, audio, a, button')) return null;
+        const x = event.clientX / window.innerWidth;
+        if (items.length > 1 && x < 1 / 3) return 'prev';
+        if (items.length > 1 && x > 2 / 3) return 'next';
+        return 'close';
+    }
+
     stage.addEventListener('click', function (event) {
-        if (event.target === stage) closeViewer();
+        const zone = zoneAt(event);
+        if (zone === 'prev') step(-1);
+        else if (zone === 'next') step(1);
+        else if (zone === 'close') closeViewer();
+    });
+
+    // Show which action a click will do through the cursor shape
+    stage.addEventListener('mousemove', function (event) {
+        stage.dataset.zone = zoneAt(event) || '';
     });
 
     document.addEventListener('keydown', function (event) {

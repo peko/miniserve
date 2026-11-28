@@ -47,7 +47,7 @@ pub struct ListingQueryParameters {
     pub order: Option<SortingOrder>,
     pub raw: Option<bool>,
     pub search: Option<String>,
-    download: Option<ArchiveMethod>,
+    pub(crate) download: Option<ArchiveMethod>,
 }
 
 /// Available sorting methods
@@ -90,6 +90,9 @@ pub enum EntryType {
 
     /// Entry is a file
     File,
+
+    /// Entry is a zip archive that can be browsed like a directory
+    Archive,
 }
 
 /// Entry
@@ -114,7 +117,7 @@ pub struct Entry {
 }
 
 impl Entry {
-    fn new(
+    pub(crate) fn new(
         name: String,
         entry_type: EntryType,
         link: String,
@@ -140,6 +143,11 @@ impl Entry {
     /// Returns whether the entry is a file
     pub fn is_file(&self) -> bool {
         self.entry_type == EntryType::File
+    }
+
+    /// Returns whether the entry is a browsable archive
+    pub fn is_archive(&self) -> bool {
+        self.entry_type == EntryType::Archive
     }
 }
 
@@ -184,77 +192,14 @@ pub fn directory_listing(
                 .body("File not found."),
         ));
     }
-    let serve_path = req.path();
-
-    let base = Path::new(serve_path);
-    let random_route_abs = format!("/{}", conf.route_prefix);
-    let abs_uri = {
-        let res = Uri::builder()
-            .scheme(req.connection_info().scheme())
-            .authority(req.connection_info().host())
-            .path_and_query(req.path())
-            .build();
-        match res {
-            Ok(uri) => uri,
-            Err(err) => return Ok(ServiceResponse::from_err(err, req.clone())),
-        }
+    let location = match ListingLocation::from_request(req, conf) {
+        Ok(location) => location,
+        Err(err) => return Ok(ServiceResponse::from_err(err, req.clone())),
     };
-    let is_root = base.parent().is_none() || Path::new(&req.path()) == Path::new(&random_route_abs);
-
-    let encoded_dir = match base.strip_prefix(random_route_abs) {
-        Ok(c_d) => Path::new("/").join(c_d),
-        Err(_) => base.to_path_buf(),
-    }
-    .display()
-    .to_string();
-
-    let breadcrumbs = {
-        let title = conf
-            .title
-            .clone()
-            .unwrap_or_else(|| req.connection_info().host().into());
-
-        let decoded = percent_decode_str(&encoded_dir).decode_utf8_lossy();
-
-        let mut res: Vec<Breadcrumb> = Vec::new();
-        let mut link_accumulator = format!("{}/", conf.route_prefix);
-        let mut components = Path::new(&*decoded).components().peekable();
-
-        while let Some(c) = components.next() {
-            let name;
-
-            match c {
-                Component::RootDir => {
-                    name = title.clone();
-                }
-                Component::Normal(s) => {
-                    name = s.to_string_lossy().to_string();
-                    link_accumulator
-                        .push_str(&(utf8_percent_encode(&name, COMPONENT).to_string() + "/"));
-                }
-                _ => name = "".to_string(),
-            };
-
-            res.push(Breadcrumb::new(
-                name,
-                if components.peek().is_some() {
-                    link_accumulator.clone()
-                } else {
-                    ".".to_string()
-                },
-            ));
-        }
-        res
-    };
+    let base = Path::new(req.path());
 
     let query_params = extract_query_parameters(req);
-    let search = query_params.search.as_ref().map(|s| s.to_lowercase());
-    let matches_search = move |filename: &str| -> bool {
-        match search {
-            Some(ref search) => filename.to_lowercase().contains(search),
-            None => true,
-        }
-    };
+    let matches_search = search_matcher(&query_params);
     let mut entries: Vec<Entry> = Vec::new();
     let mut readme: Option<(String, String)> = None;
     let readme_rx: Regex = Regex::new("^readme([.](md|txt))?$").unwrap();
@@ -304,7 +249,7 @@ pub fn directory_listing(
                         Some(external_url) => {
                             // Construct the full relative path including subdirectories
                             // encoded_dir holds the current directory path relative to the prefix (e.g., /subdir1/subdir2)
-                            let current_relative_dir = encoded_dir.trim_matches('/'); // Remove leading/trailing slashes if any
+                            let current_relative_dir = location.encoded_dir.trim_matches('/'); // Remove leading/trailing slashes if any
 
                             // Combine the relative directory path and the filename
                             let full_relative_path = if current_relative_dir.is_empty() {
@@ -326,7 +271,7 @@ pub fn directory_listing(
                                 full_relative_path // Relative path (dir + file) - should not have leading slash here
                             )
                         }
-                        None => file_url,
+                        None => file_url.clone(),
                     };
                     if conf.readme && readme_rx.is_match(&file_name.to_lowercase()) {
                         let ext = file_name.split('.').next_back().unwrap().to_lowercase();
@@ -350,9 +295,16 @@ pub fn directory_listing(
                     if !matches_search(&file_name) {
                         continue;
                     }
+                    let (entry_type, file_link) = if crate::archive_browse::is_archive_name(&file_name) {
+                        // Archives are browsed through the local server, even with an external
+                        // file URL configured.
+                        (EntryType::Archive, file_url)
+                    } else {
+                        (EntryType::File, file_link)
+                    };
                     entries.push(Entry::new(
                         file_name.clone(),
-                        EntryType::File,
+                        entry_type,
                         file_link,
                         Some(ByteSize::b(metadata.len())),
                         last_modification_date,
@@ -365,34 +317,7 @@ pub fn directory_listing(
         }
     }
 
-    match query_params.sort.unwrap_or(conf.default_sorting_method) {
-        SortingMethod::Name => entries.sort_by(|e1, e2| {
-            alphanumeric_sort::compare_str(e1.name.to_lowercase(), e2.name.to_lowercase())
-        }),
-        SortingMethod::Size => entries.sort_by(|e1, e2| {
-            // If we can't get the size of the entry (directory for instance)
-            // let's consider it's 0b
-            e2.size
-                .unwrap_or_else(|| ByteSize::b(0))
-                .cmp(&e1.size.unwrap_or_else(|| ByteSize::b(0)))
-        }),
-        SortingMethod::Date => entries.sort_by(|e1, e2| {
-            // If, for some reason, we can't get the last modification date of an entry
-            // let's consider it was modified on UNIX_EPOCH (01/01/19270 00:00:00)
-            e2.last_modification_date
-                .unwrap_or(SystemTime::UNIX_EPOCH)
-                .cmp(&e1.last_modification_date.unwrap_or(SystemTime::UNIX_EPOCH))
-        }),
-    };
-
-    if let SortingOrder::Asc = query_params.order.unwrap_or(conf.default_sorting_order) {
-        entries.reverse()
-    }
-
-    // List directories first
-    if conf.dirs_first {
-        entries.sort_by_key(|e| !e.is_dir());
-    }
+    sort_entries(&mut entries, &query_params, conf);
 
     if let Some(archive_method) = query_params.download {
         if !archive_method.is_enabled(conf.tar_enabled, conf.tar_gz_enabled, conf.zip_enabled) {
@@ -442,24 +367,172 @@ pub fn directory_listing(
                 .body(actix_web::body::BodyStream::new(rx)),
         ))
     } else {
-        Ok(ServiceResponse::new(
-            req.clone(),
-            HttpResponse::Ok().content_type(mime::TEXT_HTML_UTF_8).body(
-                renderer::page(
-                    entries,
-                    readme,
-                    &abs_uri,
-                    is_root,
-                    query_params,
-                    &breadcrumbs,
-                    &encoded_dir,
-                    conf,
-                    current_user,
-                )
-                .into_string(),
-            ),
+        Ok(render_listing(
+            req,
+            conf,
+            &location,
+            entries,
+            readme,
+            query_params,
+            current_user,
         ))
     }
+}
+
+/// Where a listing is displayed: URI, breadcrumbs and the encoded directory path
+pub(crate) struct ListingLocation {
+    pub abs_uri: Uri,
+    pub is_root: bool,
+    pub encoded_dir: String,
+    pub breadcrumbs: Vec<Breadcrumb>,
+}
+
+impl ListingLocation {
+    pub(crate) fn from_request(
+        req: &HttpRequest,
+        conf: &crate::MiniserveConfig,
+    ) -> Result<Self, actix_web::http::Error> {
+        let serve_path = req.path();
+
+        let base = Path::new(serve_path);
+        let random_route_abs = format!("/{}", conf.route_prefix);
+        let abs_uri = Uri::builder()
+            .scheme(req.connection_info().scheme())
+            .authority(req.connection_info().host())
+            .path_and_query(req.path())
+            .build()?;
+        let is_root =
+            base.parent().is_none() || Path::new(&req.path()) == Path::new(&random_route_abs);
+
+        let encoded_dir = match base.strip_prefix(random_route_abs) {
+            Ok(c_d) => Path::new("/").join(c_d),
+            Err(_) => base.to_path_buf(),
+        }
+        .display()
+        .to_string();
+
+        let breadcrumbs = {
+            let title = conf
+                .title
+                .clone()
+                .unwrap_or_else(|| req.connection_info().host().into());
+
+            let decoded = percent_decode_str(&encoded_dir).decode_utf8_lossy();
+
+            let mut res: Vec<Breadcrumb> = Vec::new();
+            let mut link_accumulator = format!("{}/", conf.route_prefix);
+            let mut components = Path::new(&*decoded).components().peekable();
+
+            while let Some(c) = components.next() {
+                let name;
+
+                match c {
+                    Component::RootDir => {
+                        name = title.clone();
+                    }
+                    Component::Normal(s) => {
+                        name = s.to_string_lossy().to_string();
+                        link_accumulator
+                            .push_str(&(utf8_percent_encode(&name, COMPONENT).to_string() + "/"));
+                    }
+                    _ => name = "".to_string(),
+                };
+
+                res.push(Breadcrumb::new(
+                    name,
+                    if components.peek().is_some() {
+                        link_accumulator.clone()
+                    } else {
+                        ".".to_string()
+                    },
+                ));
+            }
+            res
+        };
+
+        Ok(Self {
+            abs_uri,
+            is_root,
+            encoded_dir,
+            breadcrumbs,
+        })
+    }
+}
+
+/// Returns a predicate telling whether a file name matches the `search` query parameter
+pub(crate) fn search_matcher(query_params: &ListingQueryParameters) -> impl Fn(&str) -> bool + use<> {
+    let search = query_params.search.as_ref().map(|s| s.to_lowercase());
+    move |filename: &str| -> bool {
+        match search {
+            Some(ref search) => filename.to_lowercase().contains(search),
+            None => true,
+        }
+    }
+}
+
+/// Sort listing entries according to the query parameters and the configuration
+pub(crate) fn sort_entries(
+    entries: &mut [Entry],
+    query_params: &ListingQueryParameters,
+    conf: &crate::MiniserveConfig,
+) {
+    match query_params.sort.unwrap_or(conf.default_sorting_method) {
+        SortingMethod::Name => entries.sort_by(|e1, e2| {
+            alphanumeric_sort::compare_str(e1.name.to_lowercase(), e2.name.to_lowercase())
+        }),
+        SortingMethod::Size => entries.sort_by(|e1, e2| {
+            // If we can't get the size of the entry (directory for instance)
+            // let's consider it's 0b
+            e2.size
+                .unwrap_or_else(|| ByteSize::b(0))
+                .cmp(&e1.size.unwrap_or_else(|| ByteSize::b(0)))
+        }),
+        SortingMethod::Date => entries.sort_by(|e1, e2| {
+            // If, for some reason, we can't get the last modification date of an entry
+            // let's consider it was modified on UNIX_EPOCH (01/01/19270 00:00:00)
+            e2.last_modification_date
+                .unwrap_or(SystemTime::UNIX_EPOCH)
+                .cmp(&e1.last_modification_date.unwrap_or(SystemTime::UNIX_EPOCH))
+        }),
+    };
+
+    if let SortingOrder::Asc = query_params.order.unwrap_or(conf.default_sorting_order) {
+        entries.reverse()
+    }
+
+    // List directories first
+    if conf.dirs_first {
+        entries.sort_by_key(|e| !e.is_dir());
+    }
+}
+
+/// Render the HTML listing page
+pub(crate) fn render_listing(
+    req: &HttpRequest,
+    conf: &crate::MiniserveConfig,
+    location: &ListingLocation,
+    entries: Vec<Entry>,
+    readme: Option<(String, String)>,
+    query_params: ListingQueryParameters,
+    current_user: Option<&CurrentUser>,
+) -> ServiceResponse {
+    ServiceResponse::new(
+        req.clone(),
+        HttpResponse::Ok().content_type(mime::TEXT_HTML_UTF_8).body(
+            renderer::page(
+                entries,
+                readme,
+                &location.abs_uri,
+                location.is_root,
+                query_params,
+                &location.breadcrumbs,
+                &location.encoded_dir,
+                conf,
+                current_user,
+            )
+            .into_string(),
+        ),
+    )
 }
 
 pub fn extract_query_parameters(req: &HttpRequest) -> ListingQueryParameters {

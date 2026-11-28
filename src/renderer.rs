@@ -681,7 +681,22 @@ fn entry_row(
                                 (entry.name) "/"
                             }
                         }
-                    } @else if entry.is_file() {
+                    } @else if entry.is_archive() && !raw {
+                        a.archive href=(parametrized_link(&entry.link, sort_method, sort_order, raw, search)) title="Browse archive" {
+                            (entry.name) "/"
+                        }
+                        a.archive-download href=(&entry.link) download title="Download archive" aria-label="Download archive" { "⤓" }
+                        @if let Some(size) = entry.size {
+                            span.mobile-info.size {
+                                (maud::display(format_size(size, show_exact_bytes)))
+                            }
+                        }
+                        @if let Some(modification_timer) = humanize_systemtime(entry.last_modification_date) {
+                            span.mobile-info.history {
+                                (sortable_title("date", &modification_timer, sort_method, sort_order, search))
+                            }
+                        }
+                    } @else if entry.is_file() || entry.is_archive() {
                         @if let Some(ref symlink_dest) = entry.symlink_info {
                             a.symlink href=(&entry.link) {
                                 (entry.name)
@@ -715,12 +730,13 @@ fn entry_row(
                     }
                 }
             }
-            td.size-cell {
-                @if let Some(size) = entry.size {
-                    @if show_exact_bytes {
-                        (maud::display(format!("{} B", size.as_u64())))
-                    }@else {
-                        (maud::display(size))
+            @if entry.is_dir() && let Some(size) = entry.size {
+                // Size already known (e.g. directory inside an archive): don't ask the API
+                td.size-cell data-size=(format_size(size, show_exact_bytes)) {}
+            } @else {
+                td.size-cell {
+                    @if let Some(size) = entry.size {
+                        (maud::display(format_size(size, show_exact_bytes)))
                     }
                 }
             }
@@ -787,15 +803,22 @@ fn media_viewer() -> Markup {
                     button type="button" #media-viewer-close title="Close (Esc)" aria-label="Close" { "✕" }
                 }
             }
-            div #media-viewer-stage {}
-            button type="button" .viewer-nav.viewer-prev #media-viewer-prev title="Previous (←)" aria-label="Previous file" { "‹" }
-            button type="button" .viewer-nav.viewer-next #media-viewer-next title="Next (→)" aria-label="Next file" { "›" }
+            div #media-viewer-stage title="Left: previous · Middle: close · Right: next" {}
         }
         script { (PreEscaped(MEDIA_VIEWER_JS)) }
     }
 }
 
 const MEDIA_VIEWER_JS: &str = include_str!("../data/gallery.js");
+
+/// Format a file size for display
+fn format_size(size: bytesize::ByteSize, show_exact_bytes: bool) -> String {
+    if show_exact_bytes {
+        format!("{} B", size.as_u64())
+    } else {
+        size.to_string()
+    }
+}
 
 /// Partial: up arrow
 fn arrow_up() -> Markup {
@@ -905,7 +928,7 @@ fn page_header(
                     }
 
                     function updateSizeCells() {
-                        const directoryCells = document.querySelectorAll('tr.entry-type-directory .size-cell');
+                        const directoryCells = document.querySelectorAll('tr.entry-type-directory .size-cell:not([data-size])');
 
                         directoryCells.forEach(cell => {
                             // Get the dir from the sibling anchor tag.

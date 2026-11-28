@@ -38,6 +38,7 @@ mod listing;
 mod pipe;
 mod renderer;
 mod webdav_fs;
+mod archive_browse;
 
 use crate::args::LogColor;
 use crate::config::MiniserveConfig;
@@ -446,6 +447,12 @@ fn configure_app(app: &mut web::ServiceConfig, conf: &MiniserveConfig) {
             // Allow file and directory deletion
             app.service(web::resource("/rm").route(web::post().to(file_op::rm_file)));
         }
+        // Browse zip and 7z archives like directories (`archive.zip/...`)
+        app.service(
+            web::resource("/{tail:.*}")
+                .guard(guard::fn_guard(archive_browse::guard))
+                .to(archive_browse::handler),
+        );
         // Handle directories
         app.service(dir_service());
     }
