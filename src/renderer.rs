@@ -798,12 +798,18 @@ fn media_viewer() -> Markup {
                 span #media-viewer-counter {}
                 span #media-viewer-title {}
                 div.viewer-actions {
+                    div.viewer-zoom role="group" aria-label="Zoom" {
+                        button type="button" data-zoom="fit" title="Fit to screen (Z)" { "Fit" }
+                        button type="button" data-zoom="width" title="Fit to width (Z)" { "Width" }
+                        button type="button" data-zoom="original" title="Original size (Z)" { "100%" }
+                    }
+                    button type="button" #media-viewer-manga aria-pressed="false" title="Manga mode: images as one vertical strip (M)" { "Manga" }
                     a #media-viewer-open target="_blank" rel="noopener" title="Open original in a new tab" { "Open" }
                     a #media-viewer-download download title="Download file" { "Download" }
                     button type="button" #media-viewer-close title="Close (Esc)" aria-label="Close" { "✕" }
                 }
             }
-            div #media-viewer-stage title="Left: previous · Middle: close · Right: next" {}
+            div #media-viewer-stage tabindex="-1" title="Left: previous · Middle: close · Right: next" {}
         }
         script { (PreEscaped(MEDIA_VIEWER_JS)) }
     }
